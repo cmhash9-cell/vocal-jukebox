@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Dark obsidian outer frame -->
+    <path
+        android:fillColor="#090D16"
+        android:pathData="M24,0h60c13.25,0 24,10.75 24,24v60c0,13.25 -10.75,24 -24,24H24C10.75,108 0,97.25 0,84V24C0,10.75 10.75,0 24,0z" />
+
+    <!-- Cyan to Indigo gradient inner rounded tile -->
+    <path android:pathData="M26,8h56c9.94,0 18,8.06 18,18v56c0,9.94 -8.06,18 -18,18H26c-9.94,0 -18,-8.06 -18,-18V26C8,16.06 16.06,8 26,8z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="8"
+                android:startY="8"
+                android:endX="100"
+                android:endY="100"
+                android:type="linear">
+                <item android:offset="0" android:color="#22D3EE" />
+                <item android:offset="1" android:color="#6366F1" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Stylized 5-bar studio waveform / jukebox equalizer icon -->
+    <path
+        android:fillColor="#070B13"
+        android:pathData="M24,46a4,4 0 0,1 8,0v16a4,4 0 0,1 -8,0z" />
+    <path
+        android:fillColor="#070B13"
+        android:pathData="M37,34a4,4 0 0,1 8,0v40a4,4 0 0,1 -8,0z" />
+    <path
+        android:fillColor="#070B13"
+        android:pathData="M50,24a4,4 0 0,1 8,0v60a4,4 0 0,1 -8,0z" />
+    <path
+        android:fillColor="#070B13"
+        android:pathData="M63,36a4,4 0 0,1 8,0v36a4,4 0 0,1 -8,0z" />
+    <path
+        android:fillColor="#070B13"
+        android:pathData="M76,45a4,4 0 0,1 8,0v18a4,4 0 0,1 -8,0z" />
+</vector>
