@@ -4,6 +4,8 @@ import android.Manifest
 import android.content.ContentUris
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.audiofx.BassBoost
+import android.media.audiofx.Equalizer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -21,6 +23,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,15 +37,23 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Equalizer
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.RepeatOne
@@ -50,6 +61,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -59,7 +71,10 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -97,7 +112,6 @@ data class Song(
 )
 
 enum class LoopMode { OFF, ALL, ONE }
-enum class FilterTab { ALL, FAVORITES }
 
 private val BgDark = Color(0xFF090D16)
 private val CardDark = Color(0xFF131B2C)
@@ -105,8 +119,17 @@ private val CardActive = Color(0xFF1A2D42)
 private val NeonCyan = Color(0xFF22D3EE)
 private val NeonIndigo = Color(0xFF818CF8)
 private val NeonAmber = Color(0xFFFBBF24)
+private val NeonRose = Color(0xFFFB7185)
 private val TextMain = Color(0xFFF1F5F9)
 private val TextSub = Color(0xFF94A3B8)
+
+private val EQ_PRESETS: Map<String, List<Float>> = linkedMapOf(
+    "Flat" to listOf(0f, 0f, 0f, 0f, 0f),
+    "Vocal Boost" to listOf(-0.25f, 0.1f, 0.55f, 0.45f, 0.2f),
+    "Bass Boost" to listOf(0.8f, 0.55f, 0.1f, 0f, 0f),
+    "Treble Crisp" to listOf(0f, 0f, 0.15f, 0.5f, 0.75f),
+    "Ghazal/Acoustic" to listOf(0.15f, 0.25f, 0.35f, 0.25f, 0.15f)
+)
 
 private fun scanDeviceMusic(context: Context): List<Song> {
     val result = mutableListOf<Song>()
@@ -152,6 +175,30 @@ private fun formatMs(ms: Long): String {
     val min = totalSec / 60L
     val sec = totalSec % 60L
     return "%02d:%02d".format(min, sec)
+}
+
+private fun loadPlaylists(context: Context): Map<String, Set<Long>> {
+    val prefs = context.getSharedPreferences("vj_prefs", Context.MODE_PRIVATE)
+    val names = prefs.getStringSet("playlist_names", emptySet()) ?: emptySet()
+    val map = linkedMapOf<String, Set<Long>>()
+    names.sorted().forEach { name ->
+        val ids = prefs.getStringSet("pl_$name", emptySet())
+            ?.mapNotNull { it.toLongOrNull() }?.toSet() ?: emptySet()
+        map[name] = ids
+    }
+    return map
+}
+
+private fun savePlaylists(context: Context, playlists: Map<String, Set<Long>>) {
+    val prefs = context.getSharedPreferences("vj_prefs", Context.MODE_PRIVATE)
+    val editor = prefs.edit()
+    val oldNames = prefs.getStringSet("playlist_names", emptySet()) ?: emptySet()
+    oldNames.filter { it !in playlists.keys }.forEach { editor.remove("pl_$it") }
+    editor.putStringSet("playlist_names", playlists.keys.toSet())
+    playlists.forEach { (name, ids) ->
+        editor.putStringSet("pl_$name", ids.map { it.toString() }.toSet())
+    }
+    editor.apply()
 }
 
 class MainActivity : ComponentActivity() {
@@ -206,7 +253,9 @@ fun JukeboxApp(player: ExoPlayer) {
             prefs.getStringSet("favs", emptySet())?.mapNotNull { it.toLongOrNull() }?.toSet() ?: emptySet()
         )
     }
-    var activeTab by remember { mutableStateOf(FilterTab.ALL) }
+    var playlists by remember { mutableStateOf(loadPlaylists(context)) }
+    // activeFilter: "__ALL__", "__FAV__", or a playlist name
+    var activeFilter by remember { mutableStateOf("__ALL__") }
     var searchQuery by remember { mutableStateOf("") }
     var currentIndex by remember { mutableIntStateOf(-1) }
     var isPlaying by remember { mutableStateOf(false) }
@@ -215,20 +264,119 @@ fun JukeboxApp(player: ExoPlayer) {
     var shuffle by remember { mutableStateOf(false) }
     var repeatMode by remember { mutableStateOf(LoopMode.ALL) }
 
+    // Dialog states
+    var showEqDialog by remember { mutableStateOf(false) }
+    var showNewPlaylistDialog by remember { mutableStateOf(false) }
+    var newPlaylistName by remember { mutableStateOf("") }
+    var songForPlaylist by remember { mutableStateOf<Song?>(null) }
+
+    // Equalizer & BassBoost state
+    var equalizerRef by remember { mutableStateOf<Equalizer?>(null) }
+    var bassBoostRef by remember { mutableStateOf<BassBoost?>(null) }
+    var boundSessionId by remember { mutableIntStateOf(0) }
+    var eqEnabled by remember { mutableStateOf(true) }
+    var eqBandLevels by remember { mutableStateOf(listOf(0f, 0f, 0f, 0f, 0f)) } // -1f..1f
+    var eqBandLabels by remember { mutableStateOf(listOf("60Hz", "230Hz", "910Hz", "3.6kHz", "14kHz")) }
+    var eqActivePreset by remember { mutableStateOf("Flat") }
+    var bassStrength by remember { mutableStateOf(0f) } // 0f..1f
+
+    fun applyEqToHardware() {
+        val eq = equalizerRef ?: return
+        try {
+            eq.enabled = eqEnabled
+            val range = eq.bandLevelRange
+            val minMb = range[0].toFloat()
+            val maxMb = range[1].toFloat()
+            val count = eq.numberOfBands.toInt()
+            for (i in 0 until count) {
+                val frac = eqBandLevels.getOrElse(i) { 0f }.coerceIn(-1f, 1f)
+                val targetMb = if (frac >= 0f) frac * maxMb else (-frac) * minMb
+                eq.setBandLevel(i.toShort(), targetMb.toInt().toShort())
+            }
+        } catch (_: Exception) { }
+
+        val bb = bassBoostRef ?: return
+        try {
+            bb.enabled = eqEnabled && bassStrength > 0.01f
+            bb.setStrength((bassStrength * 1000f).toInt().coerceIn(0, 1000).toShort())
+        } catch (_: Exception) { }
+    }
+
+    fun attachAudioFx(sessionId: Int) {
+        if (sessionId <= 0 || sessionId == boundSessionId) return
+        try {
+            equalizerRef?.release()
+            bassBoostRef?.release()
+            val eq = Equalizer(0, sessionId)
+            val bands = eq.numberOfBands.toInt().coerceAtLeast(1)
+            val labels = (0 until bands).map { idx ->
+                val hz = eq.getCenterFreq(idx.toShort()) / 1000
+                if (hz >= 1000) "${"%.1f".format(hz / 1000f)}k" else "${hz}Hz"
+            }
+            eqBandLabels = labels
+            if (eqBandLevels.size != bands) {
+                eqBandLevels = List(bands) { eqBandLevels.getOrElse(it) { 0f } }
+            }
+            val bb = BassBoost(0, sessionId)
+            equalizerRef = eq
+            bassBoostRef = bb
+            boundSessionId = sessionId
+            applyEqToHardware()
+        } catch (_: Exception) { }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            try { equalizerRef?.release() } catch (_: Exception) { }
+            try { bassBoostRef?.release() } catch (_: Exception) { }
+        }
+    }
+
     fun toggleFavorite(songId: Long) {
         val next = if (songId in favoriteIds) favoriteIds - songId else favoriteIds + songId
         favoriteIds = next
         prefs.edit().putStringSet("favs", next.map { it.toString() }.toSet()).apply()
     }
 
-    val visibleSongs = remember(songs, favoriteIds, activeTab, searchQuery) {
+    fun createPlaylist(rawName: String) {
+        val name = rawName.trim()
+        if (name.isEmpty() || name in playlists.keys) return
+        val next = LinkedHashMap(playlists)
+        next[name] = emptySet()
+        playlists = next
+        savePlaylists(context, next)
+        activeFilter = name
+    }
+
+    fun deletePlaylist(name: String) {
+        val next = LinkedHashMap(playlists)
+        next.remove(name)
+        playlists = next
+        savePlaylists(context, next)
+        if (activeFilter == name) activeFilter = "__ALL__"
+    }
+
+    fun toggleSongInPlaylist(playlistName: String, songId: Long) {
+        val current = playlists[playlistName] ?: emptySet()
+        val updated = if (songId in current) current - songId else current + songId
+        val next = LinkedHashMap(playlists)
+        next[playlistName] = updated
+        playlists = next
+        savePlaylists(context, next)
+    }
+
+    val visibleSongs = remember(songs, favoriteIds, playlists, activeFilter, searchQuery) {
         songs.filter { song ->
-            val tabOk = activeTab == FilterTab.ALL || song.id in favoriteIds
+            val filterOk = when (activeFilter) {
+                "__ALL__" -> true
+                "__FAV__" -> song.id in favoriteIds
+                else -> song.id in (playlists[activeFilter] ?: emptySet())
+            }
             val queryOk = searchQuery.isBlank() ||
                 song.title.contains(searchQuery, ignoreCase = true) ||
                 song.artist.contains(searchQuery, ignoreCase = true) ||
                 song.album.contains(searchQuery, ignoreCase = true)
-            tabOk && queryOk
+            filterOk && queryOk
         }
     }
 
@@ -242,21 +390,26 @@ fun JukeboxApp(player: ExoPlayer) {
         isPlaying = true
         durMs = s.durationMs
         posMs = 0L
+        attachAudioFx(player.audioSessionId)
     }
 
     fun playNext() {
-        if (songs.isEmpty()) return
-        val next = when {
-            shuffle && songs.size > 1 -> {
-                var c = currentIndex
-                while (c == currentIndex) c = songs.indices.random()
-                c
+        val pool = if (visibleSongs.isNotEmpty()) visibleSongs else songs
+        if (pool.isEmpty()) return
+        val curSong = songs.getOrNull(currentIndex)
+        val poolIdx = if (curSong != null) pool.indexOfFirst { it.id == curSong.id } else -1
+        val nextSong = when {
+            shuffle && pool.size > 1 -> {
+                var candidate = pool.random()
+                while (candidate.id == curSong?.id) candidate = pool.random()
+                candidate
             }
-            currentIndex + 1 < songs.size -> currentIndex + 1
-            repeatMode == LoopMode.ALL -> 0
+            poolIdx + 1 < pool.size -> pool[poolIdx + 1]
+            repeatMode == LoopMode.ALL -> pool.first()
             else -> return
         }
-        playAt(next)
+        val realIdx = songs.indexOfFirst { it.id == nextSong.id }
+        if (realIdx >= 0) playAt(realIdx)
     }
 
     fun playPrev() {
@@ -284,6 +437,7 @@ fun JukeboxApp(player: ExoPlayer) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
+                if (playing) attachAudioFx(player.audioSessionId)
             }
 
             override fun onPlaybackStateChanged(state: Int) {
@@ -303,6 +457,7 @@ fun JukeboxApp(player: ExoPlayer) {
 
     LaunchedEffect(isPlaying) {
         while (isPlaying) {
+            attachAudioFx(player.audioSessionId)
             posMs = player.currentPosition.coerceAtLeast(0L)
             val d = player.duration
             if (d > 0L) durMs = d
@@ -327,30 +482,37 @@ fun JukeboxApp(player: ExoPlayer) {
         modifier = Modifier
             .fillMaxSize()
             .background(BgDark)
-            .padding(horizontal = 16.dp, vertical = 14.dp)
+            .padding(horizontal = 16.dp, vertical = 12.dp)
     ) {
-        // Header
+        // Header with EQ & New Playlist buttons
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("VocalJukebox", color = Color.White, fontSize = 21.sp, fontWeight = FontWeight.Bold)
                 Text(
-                    text = "VocalJukebox",
-                    color = Color.White,
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    text = "${songs.size} songs · ${favoriteIds.size} favorites",
+                    "${songs.size} songs · ${playlists.size} playlists",
                     color = TextSub,
                     fontSize = 12.sp
                 )
             }
             if (hasPermission) {
-                IconButton(onClick = { songs = scanDeviceMusic(context) }) {
-                    Icon(Icons.Default.Refresh, contentDescription = "Rescan", tint = NeonCyan)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { showEqDialog = true }) {
+                        Icon(
+                            Icons.Default.Equalizer,
+                            contentDescription = "Equalizer",
+                            tint = if (eqEnabled && (eqActivePreset != "Flat" || bassStrength > 0.05f)) NeonCyan else Color.White
+                        )
+                    }
+                    IconButton(onClick = { newPlaylistName = ""; showNewPlaylistDialog = true }) {
+                        Icon(Icons.Default.PlaylistAdd, contentDescription = "New Playlist", tint = NeonAmber)
+                    }
+                    IconButton(onClick = { songs = scanDeviceMusic(context) }) {
+                        Icon(Icons.Default.Refresh, contentDescription = "Rescan", tint = NeonCyan)
+                    }
                 }
             }
         }
@@ -369,12 +531,7 @@ fun JukeboxApp(player: ExoPlayer) {
                 contentAlignment = Alignment.Center
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(
-                        Icons.Default.LibraryMusic,
-                        contentDescription = null,
-                        tint = NeonCyan,
-                        modifier = Modifier.size(60.dp)
-                    )
+                    Icon(Icons.Default.LibraryMusic, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(60.dp))
                     Spacer(Modifier.height(14.dp))
                     Text("Allow Music Access", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(6.dp))
@@ -408,7 +565,7 @@ fun JukeboxApp(player: ExoPlayer) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(
                         modifier = Modifier
-                            .size(58.dp)
+                            .size(56.dp)
                             .rotate(if (isPlaying) angle else 0f)
                             .clip(CircleShape)
                             .background(
@@ -425,7 +582,7 @@ fun JukeboxApp(player: ExoPlayer) {
                                 .background(BgDark)
                         )
                     }
-                    Spacer(Modifier.width(14.dp))
+                    Spacer(Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = currentSong?.title ?: "Select a song to play",
@@ -455,7 +612,7 @@ fun JukeboxApp(player: ExoPlayer) {
                     }
                 }
 
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(6.dp))
 
                 Slider(
                     value = posMs.toFloat(),
@@ -469,11 +626,9 @@ fun JukeboxApp(player: ExoPlayer) {
                     )
                 )
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text(formatMs(posMs), color = TextSub, fontSize = 11.sp)
+                    Text("EQ: ${if (eqEnabled) eqActivePreset else "Off"}", color = NeonCyan, fontSize = 11.sp, modifier = Modifier.clickable { showEqDialog = true })
                     Text(formatMs(durMs), color = TextSub, fontSize = 11.sp)
                 }
 
@@ -485,23 +640,22 @@ fun JukeboxApp(player: ExoPlayer) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     IconButton(onClick = { shuffle = !shuffle }) {
-                        Icon(
-                            Icons.Default.Shuffle,
-                            contentDescription = "Shuffle",
-                            tint = if (shuffle) NeonCyan else TextSub
-                        )
+                        Icon(Icons.Default.Shuffle, contentDescription = "Shuffle", tint = if (shuffle) NeonCyan else TextSub)
                     }
                     IconButton(onClick = { playPrev() }) {
                         Icon(Icons.Default.SkipPrevious, contentDescription = "Previous", tint = Color.White, modifier = Modifier.size(30.dp))
                     }
                     Box(
                         modifier = Modifier
-                            .size(54.dp)
+                            .size(52.dp)
                             .clip(CircleShape)
                             .background(NeonCyan)
                             .clickable {
                                 when {
-                                    currentSong == null && songs.isNotEmpty() -> playAt(0)
+                                    currentSong == null && visibleSongs.isNotEmpty() -> {
+                                        val idx = songs.indexOfFirst { it.id == visibleSongs.first().id }
+                                        if (idx >= 0) playAt(idx)
+                                    }
                                     isPlaying -> player.pause()
                                     else -> player.play()
                                 }
@@ -510,9 +664,9 @@ fun JukeboxApp(player: ExoPlayer) {
                     ) {
                         Icon(
                             if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                            contentDescription = if (isPlaying) "Pause" else "Play",
+                            contentDescription = "Play/Pause",
                             tint = BgDark,
-                            modifier = Modifier.size(32.dp)
+                            modifier = Modifier.size(30.dp)
                         )
                     }
                     IconButton(onClick = { playNext() }) {
@@ -537,28 +691,63 @@ fun JukeboxApp(player: ExoPlayer) {
 
         Spacer(Modifier.height(10.dp))
 
-        // Filter Chips: All / Favorites
+        // Scrollable Filter Chips: All, Favorites, + Custom Playlists
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            listOf(FilterTab.ALL to "All Songs (${songs.size})", FilterTab.FAVORITES to "Favorites (${favoriteIds.size})").forEach { (tab, label) ->
-                val active = activeTab == tab
-                Box(
+            FilterChipBox(
+                label = "All (${songs.size})",
+                active = activeFilter == "__ALL__",
+                onClick = { activeFilter = "__ALL__" }
+            )
+            FilterChipBox(
+                label = "Favorites (${favoriteIds.size})",
+                active = activeFilter == "__FAV__",
+                onClick = { activeFilter = "__FAV__" }
+            )
+            playlists.forEach { (plName, ids) ->
+                Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(10.dp))
-                        .background(if (active) NeonCyan else CardDark)
-                        .border(1.dp, if (active) NeonCyan else Color(0xFF26354E), RoundedCornerShape(10.dp))
-                        .clickable { activeTab = tab }
-                        .padding(horizontal = 14.dp, vertical = 7.dp)
+                        .background(if (activeFilter == plName) NeonCyan else CardDark)
+                        .border(1.dp, if (activeFilter == plName) NeonCyan else Color(0xFF26354E), RoundedCornerShape(10.dp))
+                        .clickable { activeFilter = plName }
+                        .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = label,
-                        color = if (active) BgDark else TextMain,
+                        text = "$plName (${ids.size})",
+                        color = if (activeFilter == plName) BgDark else TextMain,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold
                     )
+                    Spacer(Modifier.width(4.dp))
+                    Icon(
+                        Icons.Default.Close,
+                        contentDescription = "Delete playlist",
+                        tint = if (activeFilter == plName) BgDark else TextSub,
+                        modifier = Modifier
+                            .size(15.dp)
+                            .clickable { deletePlaylist(plName) }
+                    )
                 }
+            }
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0xFF1A253A))
+                    .border(1.dp, NeonAmber.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                    .clickable { newPlaylistName = ""; showNewPlaylistDialog = true }
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Default.Add, contentDescription = null, tint = NeonAmber, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(3.dp))
+                Text("New", color = NeonAmber, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             }
         }
 
@@ -592,7 +781,7 @@ fun JukeboxApp(player: ExoPlayer) {
 
         Spacer(Modifier.height(10.dp))
 
-        // Song Queue List
+        // Song List
         LazyColumn(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -600,15 +789,14 @@ fun JukeboxApp(player: ExoPlayer) {
             if (visibleSongs.isEmpty()) {
                 item {
                     Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 36.dp),
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 36.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
                             when {
                                 songs.isEmpty() -> "No music files found on your phone."
-                                activeTab == FilterTab.FAVORITES -> "No favorites yet — tap the heart icon on any song."
+                                activeFilter == "__FAV__" -> "No favorites yet — tap the heart icon on any song."
+                                activeFilter != "__ALL__" -> "Playlist "$activeFilter" is empty — tap + on any song to add it."
                                 else -> "No matching tracks."
                             },
                             color = TextSub,
@@ -632,13 +820,13 @@ fun JukeboxApp(player: ExoPlayer) {
                                 RoundedCornerShape(14.dp)
                             )
                             .clickable { playAt(realIdx) }
-                            .padding(start = 12.dp, top = 8.dp, bottom = 8.dp, end = 4.dp),
+                            .padding(start = 12.dp, top = 7.dp, bottom = 7.dp, end = 2.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(34.dp)
-                                .clip(RoundedCornerShape(10.dp))
+                                .size(32.dp)
+                                .clip(RoundedCornerShape(9.dp))
                                 .background(if (active) NeonCyan else Color(0xFF1F2A40)),
                             contentAlignment = Alignment.Center
                         ) {
@@ -649,7 +837,7 @@ fun JukeboxApp(player: ExoPlayer) {
                                 fontSize = 12.sp
                             )
                         }
-                        Spacer(Modifier.width(12.dp))
+                        Spacer(Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = song.title,
@@ -667,6 +855,9 @@ fun JukeboxApp(player: ExoPlayer) {
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
+                        IconButton(onClick = { songForPlaylist = song }) {
+                            Icon(Icons.Default.PlaylistAdd, contentDescription = "Add to playlist", tint = TextSub, modifier = Modifier.size(20.dp))
+                        }
                         IconButton(onClick = { toggleFavorite(song.id) }) {
                             Icon(
                                 if (isFav) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
@@ -679,5 +870,210 @@ fun JukeboxApp(player: ExoPlayer) {
                 }
             }
         }
+    }
+
+    // Equalizer Dialog
+    if (showEqDialog) {
+        AlertDialog(
+            onDismissRequest = { showEqDialog = false },
+            containerColor = CardDark,
+            titleContentColor = Color.White,
+            title = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Audio Equalizer", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                    Switch(
+                        checked = eqEnabled,
+                        onCheckedChange = { eqEnabled = it; applyEqToHardware() },
+                        colors = SwitchDefaults.colors(checkedThumbColor = BgDark, checkedTrackColor = NeonCyan)
+                    )
+                }
+            },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    // Presets Row
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        EQ_PRESETS.forEach { (name, vals) ->
+                            FilterChipBox(
+                                label = name,
+                                active = eqActivePreset == name,
+                                onClick = {
+                                    eqActivePreset = name
+                                    eqBandLevels = List(eqBandLabels.size) { vals.getOrElse(it) { 0f } }
+                                    eqEnabled = true
+                                    applyEqToHardware()
+                                }
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    // Band Sliders
+                    eqBandLabels.forEachIndexed { idx, label ->
+                        val v = eqBandLevels.getOrElse(idx) { 0f }
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                            Text(label, color = TextSub, fontSize = 11.sp, modifier = Modifier.width(46.dp))
+                            Slider(
+                                value = v,
+                                onValueChange = { nv ->
+                                    val copy = eqBandLevels.toMutableList()
+                                    while (copy.size <= idx) copy.add(0f)
+                                    copy[idx] = nv
+                                    eqBandLevels = copy
+                                    eqActivePreset = "Custom"
+                                    applyEqToHardware()
+                                },
+                                valueRange = -1f..1f,
+                                modifier = Modifier.weight(1f),
+                                colors = SliderDefaults.colors(thumbColor = NeonCyan, activeTrackColor = NeonCyan)
+                            )
+                            Text(
+                                "${if (v > 0.02f) "+" else ""}${(v * 12).toInt()}dB",
+                                color = NeonCyan,
+                                fontSize = 11.sp,
+                                modifier = Modifier.width(38.dp)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    // Bass Boost
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text("Bass", color = NeonAmber, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(46.dp))
+                        Slider(
+                            value = bassStrength,
+                            onValueChange = { bassStrength = it; applyEqToHardware() },
+                            valueRange = 0f..1f,
+                            modifier = Modifier.weight(1f),
+                            colors = SliderDefaults.colors(thumbColor = NeonAmber, activeTrackColor = NeonAmber)
+                        )
+                        Text("${(bassStrength * 100).toInt()}%", color = NeonAmber, fontSize = 11.sp, modifier = Modifier.width(38.dp))
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showEqDialog = false }) {
+                    Text("Done", color = NeonCyan, fontWeight = FontWeight.Bold)
+                }
+            }
+        )
+    }
+
+    // New Playlist Dialog
+    if (showNewPlaylistDialog) {
+        AlertDialog(
+            onDismissRequest = { showNewPlaylistDialog = false },
+            containerColor = CardDark,
+            titleContentColor = Color.White,
+            title = { Text("Create Playlist", fontWeight = FontWeight.Bold) },
+            text = {
+                OutlinedTextField(
+                    value = newPlaylistName,
+                    onValueChange = { newPlaylistName = it },
+                    placeholder = { Text("e.g. Ghazals, Favorites, Road Trip", color = TextSub) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = NeonCyan,
+                        unfocusedBorderColor = Color(0xFF26354E),
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White
+                    )
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    createPlaylist(newPlaylistName)
+                    showNewPlaylistDialog = false
+                }) {
+                    Text("Create", color = NeonCyan, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNewPlaylistDialog = false }) {
+                    Text("Cancel", color = TextSub)
+                }
+            }
+        )
+    }
+
+    // Add Song to Playlist Dialog
+    songForPlaylist?.let { targetSong ->
+        AlertDialog(
+            onDismissRequest = { songForPlaylist = null },
+            containerColor = CardDark,
+            titleContentColor = Color.White,
+            title = {
+                Text(
+                    "Add "${targetSong.title}"",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (playlists.isEmpty()) {
+                        Text("No playlists yet. Create one first!", color = TextSub, fontSize = 13.sp)
+                    } else {
+                        playlists.forEach { (plName, ids) ->
+                            val included = targetSong.id in ids
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (included) CardActive else BgDark)
+                                    .clickable { toggleSongInPlaylist(plName, targetSong.id) }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(plName, color = Color.White, fontWeight = FontWeight.Medium)
+                                if (included) {
+                                    Icon(Icons.Default.Check, contentDescription = "Added", tint = NeonCyan, modifier = Modifier.size(18.dp))
+                                } else {
+                                    Icon(Icons.Default.Add, contentDescription = "Add", tint = TextSub, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    songForPlaylist = null
+                    if (playlists.isEmpty()) {
+                        newPlaylistName = ""
+                        showNewPlaylistDialog = true
+                    }
+                }) {
+                    Text(if (playlists.isEmpty()) "New Playlist" else "Done", color = NeonCyan, fontWeight = FontWeight.Bold)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun FilterChipBox(label: String, active: Boolean, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (active) NeonCyan else CardDark)
+            .border(1.dp, if (active) NeonCyan else Color(0xFF26354E), RoundedCornerShape(10.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+    ) {
+        Text(
+            text = label,
+            color = if (active) BgDark else TextMain,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold
+        )
     }
 }
