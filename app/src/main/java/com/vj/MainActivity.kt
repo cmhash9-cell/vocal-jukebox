@@ -96,7 +96,7 @@ data class Song(
     val uri: Uri
 )
 
-enum class RepeatMode { OFF, ALL, ONE }
+enum class LoopMode { OFF, ALL, ONE }
 enum class FilterTab { ALL, FAVORITES }
 
 private val BgDark = Color(0xFF090D16)
@@ -213,7 +213,7 @@ fun JukeboxApp(player: ExoPlayer) {
     var posMs by remember { mutableLongStateOf(0L) }
     var durMs by remember { mutableLongStateOf(0L) }
     var shuffle by remember { mutableStateOf(false) }
-    var repeatMode by remember { mutableStateOf(RepeatMode.ALL) }
+    var repeatMode by remember { mutableStateOf(LoopMode.ALL) }
 
     fun toggleFavorite(songId: Long) {
         val next = if (songId in favoriteIds) favoriteIds - songId else favoriteIds + songId
@@ -253,7 +253,7 @@ fun JukeboxApp(player: ExoPlayer) {
                 c
             }
             currentIndex + 1 < songs.size -> currentIndex + 1
-            repeatMode == RepeatMode.ALL -> 0
+            repeatMode == LoopMode.ALL -> 0
             else -> return
         }
         playAt(next)
@@ -288,7 +288,7 @@ fun JukeboxApp(player: ExoPlayer) {
 
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_ENDED) {
-                    if (repeatMode == RepeatMode.ONE) {
+                    if (repeatMode == LoopMode.ONE) {
                         player.seekTo(0L)
                         player.play()
                     } else {
@@ -520,15 +520,15 @@ fun JukeboxApp(player: ExoPlayer) {
                     }
                     IconButton(onClick = {
                         repeatMode = when (repeatMode) {
-                            RepeatMode.OFF -> RepeatMode.ALL
-                            RepeatMode.ALL -> RepeatMode.ONE
-                            RepeatMode.ONE -> RepeatMode.OFF
+                            LoopMode.OFF -> LoopMode.ALL
+                            LoopMode.ALL -> LoopMode.ONE
+                            LoopMode.ONE -> LoopMode.OFF
                         }
                     }) {
                         Icon(
-                            if (repeatMode == RepeatMode.ONE) Icons.Default.RepeatOne else Icons.Default.Repeat,
+                            if (repeatMode == LoopMode.ONE) Icons.Default.RepeatOne else Icons.Default.Repeat,
                             contentDescription = "Repeat",
-                            tint = if (repeatMode != RepeatMode.OFF) NeonCyan else TextSub
+                            tint = if (repeatMode != LoopMode.OFF) NeonCyan else TextSub
                         )
                     }
                 }
