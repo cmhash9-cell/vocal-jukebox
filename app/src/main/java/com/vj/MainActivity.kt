@@ -798,7 +798,7 @@ fun JukeboxApp(player: ExoPlayer) {
                             when {
                                 songs.isEmpty() -> "No music files found on your phone."
                                 activeFilter == "__FAV__" -> "No favorites yet — tap the heart icon on any song."
-                                activeFilter != "__ALL__" -> "Playlist "$activeFilter" is empty — tap + on any song to add it."
+                                activeFilter != "__ALL__" -> "Playlist \"$activeFilter\" is empty — tap + on any song to add it."
                                 else -> "No matching tracks."
                             },
                             color = TextSub,
@@ -1011,7 +1011,7 @@ fun JukeboxApp(player: ExoPlayer) {
             titleContentColor = Color.White,
             title = {
                 Text(
-                    "Add "${targetSong.title}"",
+                    "Add \"${targetSong.title}\"",
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     fontSize = 16.sp,
