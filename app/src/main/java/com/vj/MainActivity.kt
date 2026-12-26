@@ -52,6 +52,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Equalizer
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -114,7 +115,9 @@ data class Song(
     val artist: String,
     val album: String,
     val durationMs: Long,
-    val uri: Uri
+    val uri: Uri,
+    val folderName: String = "Music",
+    val folderPath: String = "Music"
 )
 
 enum class LoopMode { OFF, ALL, ONE }
@@ -140,13 +143,18 @@ private val EQ_PRESETS: Map<String, List<Float>> = linkedMapOf(
 private fun scanDeviceMusic(context: Context): List<Song> {
     val result = mutableListOf<Song>()
     val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
-    val projection = arrayOf(
+    val projList = mutableListOf(
         MediaStore.Audio.Media._ID,
         MediaStore.Audio.Media.TITLE,
         MediaStore.Audio.Media.ARTIST,
         MediaStore.Audio.Media.ALBUM,
-        MediaStore.Audio.Media.DURATION
+        MediaStore.Audio.Media.DURATION,
+        MediaStore.Audio.Media.DATA
     )
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        projList.add(MediaStore.Audio.Media.RELATIVE_PATH)
+    }
+    val projection = projList.toTypedArray()
     val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0"
     val sortOrder = "${MediaStore.Audio.Media.TITLE} ASC"
 
@@ -156,11 +164,23 @@ private fun scanDeviceMusic(context: Context): List<Song> {
         val artistCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
         val albumCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
         val durCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
+        val dataCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATA)
+        val relCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            cursor.getColumnIndex(MediaStore.Audio.Media.RELATIVE_PATH)
+        } else -1
 
         while (cursor.moveToNext()) {
             val id = cursor.getLong(idCol)
             val duration = cursor.getLong(durCol)
             if (duration < 1000L) continue
+            val rawRel = if (relCol >= 0) cursor.getString(relCol)?.trim()?.trim('/') else null
+            val rawData = if (dataCol >= 0) cursor.getString(dataCol) else null
+            val folderPath = when {
+                !rawRel.isNullOrBlank() -> rawRel
+                !rawData.isNullOrBlank() && rawData.contains('/') -> rawData.substringBeforeLast('/').trimEnd('/')
+                else -> "Internal Storage"
+            }
+            val folderName = folderPath.substringAfterLast('/').ifBlank { "Internal Storage" }
             result.add(
                 Song(
                     id = id,
@@ -168,7 +188,9 @@ private fun scanDeviceMusic(context: Context): List<Song> {
                     artist = cursor.getString(artistCol) ?: "Unknown Artist",
                     album = cursor.getString(albumCol) ?: "Single",
                     durationMs = duration,
-                    uri = ContentUris.withAppendedId(collection, id)
+                    uri = ContentUris.withAppendedId(collection, id),
+                    folderName = folderName,
+                    folderPath = folderPath
                 )
             )
         }
@@ -282,6 +304,10 @@ fun JukeboxApp(player: ExoPlayer) {
     var repeatMode by remember { mutableStateOf(LoopMode.ALL) }
 
     // Dialog states
+    var selectedFolders by remember {
+        mutableStateOf(prefs.getStringSet("selected_folders", emptySet())?.toSet() ?: emptySet())
+    }
+    var showFoldersDialog by remember { mutableStateOf(false) }
     var showEqDialog by remember { mutableStateOf(false) }
     var showNewPlaylistDialog by remember { mutableStateOf(false) }
     var newPlaylistName by remember { mutableStateOf("") }
@@ -382,18 +408,60 @@ fun JukeboxApp(player: ExoPlayer) {
         savePlaylists(context, next)
     }
 
-    val visibleSongs = remember(songs, favoriteIds, playlists, activeFilter, searchQuery) {
-        songs.filter { song ->
-            val filterOk = when (activeFilter) {
-                "__ALL__" -> true
-                "__FAV__" -> song.id in favoriteIds
-                else -> song.id in (playlists[activeFilter] ?: emptySet())
+    fun updateSelectedFolders(next: Set<String>) {
+        selectedFolders = next
+        prefs.edit().putStringSet("selected_folders", next.toSet()).apply()
+    }
+
+    val availableFolders = remember(songs) {
+        songs.groupBy { it.folderPath }
+            .map { (path, list) -> Triple(path, list.first().folderName, list.size) }
+            .sortedBy { it.second.lowercase() }
+    }
+
+    val folderSongs = remember(songs, selectedFolders) {
+        if (selectedFolders.isEmpty()) songs
+        else songs.filter { it.folderPath in selectedFolders }
+    }
+
+    val visibleSongs = remember(songs, folderSongs, favoriteIds, playlists, activeFilter, searchQuery) {
+        val base = when (activeFilter) {
+            "__ALL__" -> folderSongs
+            "__FAV__" -> folderSongs.filter { it.id in favoriteIds }
+            else -> songs.filter { it.id in (playlists[activeFilter] ?: emptySet()) }
+        }
+        val cleanQuery = searchQuery.trim().lowercase()
+            .replace(Regex("[_\\-]+"), " ")
+            .replace(Regex("\\s+"), " ")
+        if (cleanQuery.isEmpty()) {
+            base
+        } else {
+            val tokens = cleanQuery.split(" ").filter { it.isNotEmpty() }
+            fun normalize(text: String): String {
+                val lower = text.trim().lowercase()
+                if (lower == "<unknown>" || lower == "unknown" || lower == "unknown artist") return ""
+                return lower.replace(Regex("[_\\-]+"), " ").replace(Regex("\\s+"), " ")
             }
-            val queryOk = searchQuery.isBlank() ||
-                song.title.contains(searchQuery, ignoreCase = true) ||
-                song.artist.contains(searchQuery, ignoreCase = true) ||
-                song.album.contains(searchQuery, ignoreCase = true)
-            filterOk && queryOk
+            base.mapNotNull { song ->
+                val titleNorm = normalize(song.title)
+                val artistNorm = normalize(song.artist)
+                val albumNorm = normalize(song.album)
+                val combined = "$titleNorm $artistNorm $albumNorm"
+                val allMatch = tokens.all { token -> combined.contains(token) }
+                if (!allMatch) {
+                    null
+                } else {
+                    val rank = when {
+                        titleNorm.startsWith(cleanQuery) -> 0
+                        titleNorm.contains(cleanQuery) -> 1
+                        tokens.all { titleNorm.contains(it) } -> 2
+                        tokens.all { artistNorm.contains(it) } -> 3
+                        else -> 4
+                    }
+                    rank to song
+                }
+            }.sortedWith(compareBy({ it.first }, { it.second.title.lowercase() }))
+                .map { it.second }
         }
     }
 
@@ -552,13 +620,20 @@ fun JukeboxApp(player: ExoPlayer) {
             Column(modifier = Modifier.weight(1f)) {
                 Text("VocalJukebox", color = Color.White, fontSize = 21.sp, fontWeight = FontWeight.Bold)
                 Text(
-                    "${songs.size} songs · ${playlists.size} playlists",
+                    if (selectedFolders.isEmpty()) "${songs.size} songs · All folders" else "${folderSongs.size} songs · ${selectedFolders.size} folder${if (selectedFolders.size > 1) "s" else ""}",
                     color = TextSub,
                     fontSize = 12.sp
                 )
             }
             if (hasPermission) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { showFoldersDialog = true }) {
+                        Icon(
+                            Icons.Default.Folder,
+                            contentDescription = "Select Folders",
+                            tint = if (selectedFolders.isNotEmpty()) NeonCyan else Color.White
+                        )
+                    }
                     IconButton(onClick = { showEqDialog = true }) {
                         Icon(
                             Icons.Default.Equalizer,
@@ -760,7 +835,12 @@ fun JukeboxApp(player: ExoPlayer) {
             verticalAlignment = Alignment.CenterVertically
         ) {
             FilterChipBox(
-                label = "All (${songs.size})",
+                label = if (selectedFolders.isEmpty()) "All (${folderSongs.size})" else "Folders (${selectedFolders.size})",
+                active = selectedFolders.isNotEmpty() && activeFilter == "__ALL__",
+                onClick = { showFoldersDialog = true }
+            )
+            FilterChipBox(
+                label = "Songs (${folderSongs.size})",
                 active = activeFilter == "__ALL__",
                 onClick = { activeFilter = "__ALL__" }
             )
@@ -855,6 +935,7 @@ fun JukeboxApp(player: ExoPlayer) {
                         Text(
                             when {
                                 songs.isEmpty() -> "No music files found on your phone."
+                                searchQuery.isNotBlank() -> "No songs matching \"${searchQuery.trim()}\"."
                                 activeFilter == "__FAV__" -> "No favorites yet — tap the heart icon on any song."
                                 activeFilter != "__ALL__" -> "Playlist \"$activeFilter\" is empty — tap + on any song to add it."
                                 else -> "No matching tracks."
@@ -1113,6 +1194,96 @@ fun JukeboxApp(player: ExoPlayer) {
                     }
                 }) {
                     Text(if (playlists.isEmpty()) "New Playlist" else "Done", color = NeonCyan, fontWeight = FontWeight.Bold)
+                }
+            }
+        )
+    }
+
+    // Select Folders Dialog
+    if (showFoldersDialog) {
+        AlertDialog(
+            onDismissRequest = { showFoldersDialog = false },
+            containerColor = CardDark,
+            titleContentColor = Color.White,
+            title = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Select Folders", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                    TextButton(onClick = { updateSelectedFolders(emptySet()) }) {
+                        Text("All", color = if (selectedFolders.isEmpty()) NeonCyan else TextSub, fontSize = 13.sp)
+                    }
+                }
+            },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (availableFolders.isEmpty()) {
+                        Text("No music folders found.", color = TextSub, fontSize = 13.sp)
+                    } else {
+                        Text(
+                            if (selectedFolders.isEmpty()) "Showing all storage folders. Tap any folder to play only from it."
+                            else "Showing only checked folders.",
+                            color = TextSub,
+                            fontSize = 12.sp
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        availableFolders.forEach { (path, name, count) ->
+                            val isSelected = path in selectedFolders
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (isSelected) CardActive else BgDark)
+                                    .border(
+                                        1.dp,
+                                        if (isSelected) NeonCyan.copy(alpha = 0.7f) else Color(0xFF223048),
+                                        RoundedCornerShape(10.dp)
+                                    )
+                                    .clickable {
+                                        val next = if (isSelected) selectedFolders - path else selectedFolders + path
+                                        updateSelectedFolders(next)
+                                        activeFilter = "__ALL__"
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = name,
+                                        color = if (isSelected) NeonCyan else Color.White,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 14.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "$path · $count songs",
+                                        color = TextSub,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Icon(
+                                    if (isSelected) Icons.Default.Check else Icons.Default.Folder,
+                                    contentDescription = null,
+                                    tint = if (isSelected) NeonCyan else TextSub,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showFoldersDialog = false }) {
+                    Text("Done", color = NeonCyan, fontWeight = FontWeight.Bold)
                 }
             }
         )
