@@ -86,6 +86,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -99,7 +100,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import kotlinx.coroutines.delay
@@ -208,7 +212,16 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        player = ExoPlayer.Builder(this).build()
+        player = ExoPlayer.Builder(this)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(C.USAGE_MEDIA)
+                    .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+                    .build(),
+                true
+            )
+            .setWakeMode(C.WAKE_MODE_LOCAL)
+            .build()
 
         setContent {
             MaterialTheme(
@@ -259,6 +272,8 @@ fun JukeboxApp(player: ExoPlayer) {
     // activeFilter: "__ALL__", "__FAV__", or a playlist name
     var activeFilter by remember { mutableStateOf("__ALL__") }
     var searchQuery by remember { mutableStateOf("") }
+    var playbackQueue by remember { mutableStateOf<List<Song>>(emptyList()) }
+    var consecutiveErrors by remember { mutableIntStateOf(0) }
     var currentIndex by remember { mutableIntStateOf(-1) }
     var isPlaying by remember { mutableStateOf(false) }
     var posMs by remember { mutableLongStateOf(0L) }
@@ -382,8 +397,13 @@ fun JukeboxApp(player: ExoPlayer) {
         }
     }
 
-    fun playAt(index: Int) {
+    fun playAt(index: Int, newQueue: List<Song>? = null) {
         if (index !in songs.indices) return
+        if (newQueue != null) {
+            playbackQueue = newQueue.toList()
+        } else if (playbackQueue.isEmpty()) {
+            playbackQueue = if (visibleSongs.isNotEmpty()) visibleSongs.toList() else songs.toList()
+        }
         val s = songs[index]
         currentIndex = index
         player.setMediaItem(MediaItem.fromUri(s.uri))
@@ -396,7 +416,11 @@ fun JukeboxApp(player: ExoPlayer) {
     }
 
     fun playNext() {
-        val pool = if (visibleSongs.isNotEmpty()) visibleSongs else songs
+        val pool = when {
+            playbackQueue.isNotEmpty() -> playbackQueue
+            visibleSongs.isNotEmpty() -> visibleSongs
+            else -> songs
+        }
         if (pool.isEmpty()) return
         val curSong = songs.getOrNull(currentIndex)
         val poolIdx = if (curSong != null) pool.indexOfFirst { it.id == curSong.id } else -1
@@ -415,13 +439,29 @@ fun JukeboxApp(player: ExoPlayer) {
     }
 
     fun playPrev() {
-        if (songs.isEmpty()) return
+        val pool = when {
+            playbackQueue.isNotEmpty() -> playbackQueue
+            visibleSongs.isNotEmpty() -> visibleSongs
+            else -> songs
+        }
+        if (pool.isEmpty()) return
         if (player.currentPosition > 3000L) {
             player.seekTo(0L)
             return
         }
-        val prev = if (currentIndex > 0) currentIndex - 1 else songs.lastIndex
-        playAt(prev)
+        val curSong = songs.getOrNull(currentIndex)
+        val poolIdx = if (curSong != null) pool.indexOfFirst { it.id == curSong.id } else -1
+        val prevSong = when {
+            shuffle && pool.size > 1 -> {
+                var candidate = pool.random()
+                while (candidate.id == curSong?.id) candidate = pool.random()
+                candidate
+            }
+            poolIdx > 0 -> pool[poolIdx - 1]
+            else -> pool.last()
+        }
+        val realIdx = songs.indexOfFirst { it.id == prevSong.id }
+        if (realIdx >= 0) playAt(realIdx)
     }
 
     val permLauncher = rememberLauncherForActivityResult(
@@ -435,21 +475,38 @@ fun JukeboxApp(player: ExoPlayer) {
         if (hasPermission) songs = scanDeviceMusic(context)
     }
 
+    val currentPlayNext by rememberUpdatedState { playNext() }
+    val currentRepeatMode by rememberUpdatedState(repeatMode)
+    val currentQueueSize by rememberUpdatedState(if (playbackQueue.isNotEmpty()) playbackQueue.size else visibleSongs.size)
+
     DisposableEffect(player) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
-                if (playing) attachAudioFx(player.audioSessionId)
+                if (playing) {
+                    consecutiveErrors = 0
+                    attachAudioFx(player.audioSessionId)
+                }
             }
 
             override fun onPlaybackStateChanged(state: Int) {
-                if (state == Player.STATE_ENDED) {
-                    if (repeatMode == LoopMode.ONE) {
+                if (state == Player.STATE_READY && player.duration > 0L) {
+                    durMs = player.duration
+                } else if (state == Player.STATE_ENDED) {
+                    if (currentRepeatMode == LoopMode.ONE) {
                         player.seekTo(0L)
                         player.play()
                     } else {
-                        playNext()
+                        currentPlayNext()
                     }
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                val maxSkips = currentQueueSize.coerceAtLeast(1)
+                if (consecutiveErrors < maxSkips) {
+                    consecutiveErrors += 1
+                    currentPlayNext()
                 }
             }
         }
@@ -655,8 +712,9 @@ fun JukeboxApp(player: ExoPlayer) {
                             .clickable {
                                 when {
                                     currentSong == null && visibleSongs.isNotEmpty() -> {
-                                        val idx = songs.indexOfFirst { it.id == visibleSongs.first().id }
-                                        if (idx >= 0) playAt(idx)
+                                        val target = if (shuffle && visibleSongs.size > 1) visibleSongs.random() else visibleSongs.first()
+                                        val idx = songs.indexOfFirst { it.id == target.id }
+                                        if (idx >= 0) playAt(idx, newQueue = visibleSongs)
                                     }
                                     isPlaying -> player.pause()
                                     else -> player.play()
@@ -821,7 +879,7 @@ fun JukeboxApp(player: ExoPlayer) {
                                 if (active) NeonCyan.copy(alpha = 0.7f) else Color(0xFF223048),
                                 RoundedCornerShape(14.dp)
                             )
-                            .clickable { playAt(realIdx) }
+                            .clickable { playAt(realIdx, newQueue = visibleSongs) }
                             .padding(start = 12.dp, top = 7.dp, bottom = 7.dp, end = 2.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
